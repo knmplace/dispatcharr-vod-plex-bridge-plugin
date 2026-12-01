@@ -2751,7 +2751,7 @@ async function pollActivationStatus() {
     // Surface a toast the first time we see a job land in "error" status,
     // then remember it so we don't re-toast on every subsequent poll.
     errored.forEach(j => {
-      showToast('Activation job failed', `"${activationJobLabel(j)}" — job stopped, see Logs tab`, 'error');
+      showToast('Activation job failed', j.error || `"${activationJobLabel(j)}" — job stopped, see Logs tab`, 'error');
       activationKnownJobIds.add('seen:' + j._key);
     });
 

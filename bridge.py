@@ -2644,47 +2644,126 @@ class BridgeCore:
     PLEX_CONFIRM_POLL_SECS = 3
     PLEX_CONFIRM_TIMEOUT_SECS = 900
 
-    def _wait_for_plex_episode_confirmation(self, job_id, job):
-        """After our own batches finish, Plex is still analyzing the files
-        in the background (HEAD/probe + library scan). Poll Plex's own
-        library JSON via _fetch_plex_episode_sizes() every few seconds so
-        the dashboard can show a live completed/pending count for this
-        phase too, instead of the pill disappearing while Plex is still
-        working -- this was the exact confusion the user hit live-testing
-        a 47-episode activation (pill gone, but Plex still climbing
-        11->14->17 episodes for several more minutes)."""
-        eids = list(job["activated"])
-        if not eids:
-            with self._episode_job_lock:
-                job["status"] = "done"
-                job["finished_at"] = time.time()
-            return
+    PLEX_EPISODE_RESCAN_INTERVAL_SECS = 45
+    PLEX_EPISODE_RESCAN_MAX_ATTEMPTS = 3
 
-        deadline = time.time() + self.PLEX_CONFIRM_TIMEOUT_SECS
+    def _request_plex_episode_scans(self, episode_ids):
+        """Request scans, not completion, for the affected episode folders.
+
+        A previously indexed sibling identifies the show's path on the Plex
+        host. Without one, fall back to a section scan rather than guessing
+        a mount path. Confirmation remains the responsibility of the poller.
+        """
+        plex_url = self.settings.get("plex_url", "")
+        token = self.settings.get("plex_token", "")
+        if not plex_url or not token:
+            return False
+        headers = {"X-Plex-Token": token, "Accept": "application/json"}
+        sections = {}
+        for eid in episode_ids:
+            entry = self._episodes_activated.get(str(eid))
+            if not entry:
+                continue
+            category = self._resolve_series_category(entry.get("category_id"))
+            section = category.get("plex_library_section") if category else None
+            if section in (None, "", self.PLEX_SECTION_UNSET):
+                continue
+            sections.setdefault(section, set()).add(str(entry.get("series_id")))
+        if not sections:
+            return False
+
+        accepted = True
+        with self._plex_scan_lock:
+            for section, series_ids in sections.items():
+                paths = {}
+                try:
+                    response = requests.get(
+                        f"{plex_url}/library/sections/{section}/all",
+                        headers=headers, params={"type": 4}, timeout=5,
+                    )
+                    if response.status_code != 200:
+                        return False
+                    items = response.json()["MediaContainer"].get("Metadata", [])
+                    for item in items:
+                        for media in item.get("Media", []):
+                            for part in media.get("Part", []):
+                                filename = part.get("file", "")
+                                match = re.search(r"\[(\d+)\]\.(?:mkv|mp4)$", filename)
+                                sibling = self._episodes_activated.get(match.group(1)) if match else None
+                                if not sibling or str(sibling.get("series_id")) not in series_ids:
+                                    continue
+                                category = self._resolve_series_category(sibling.get("category_id"))
+                                if not category or category.get("plex_library_section") != section:
+                                    continue
+                                # Plex supplies this absolute path. Preserve
+                                # Windows separators when Plex runs on Windows.
+                                separator = "\\" if "\\" in filename else "/"
+                                bits = filename.rsplit(separator, 2)
+                                if len(bits) == 3 and bits[0]:
+                                    paths.setdefault(str(sibling.get("series_id")), set()).add(bits[0])
+                    # If any show has no indexed sibling, a section scan is
+                    # still needed; otherwise restrict scans to those shows.
+                    targets = sorted({p for values in paths.values() for p in values})
+                    if not series_ids.issubset(paths):
+                        targets = [None]
+                    for path in targets:
+                        if self._episode_job_stop.is_set():
+                            return False
+                        response = requests.get(
+                            f"{plex_url}/library/sections/{section}/refresh",
+                            headers=headers, params={"path": path} if path else {}, timeout=5,
+                        )
+                        if response.status_code not in (200, 204):
+                            accepted = False
+                except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
+                    # Request exceptions can include URLs/tokens; keep the
+                    # dashboard diagnostic safe to share.
+                    accepted = False
+        return accepted
+
+    def _wait_for_plex_episode_confirmation(self, job_id, job):
+        """Confirm requested episodes and retry scans after stalled progress."""
+        eids = list(job["activated"])
+        deadline = time.monotonic() + self.PLEX_CONFIRM_TIMEOUT_SECS
+        next_rescan = time.monotonic() + self.PLEX_EPISODE_RESCAN_INTERVAL_SECS
+        attempts = 0
         pending = set(eids)
-        while pending and time.time() < deadline and not self._episode_job_stop.is_set():
+        while pending and time.monotonic() < deadline and not self._episode_job_stop.is_set():
             try:
                 sizes = self._fetch_plex_episode_sizes(list(pending))
-            except Exception as e:
-                logger.error(f"Episode activation job {job_id}: Plex confirmation poll failed: {e}")
+            except Exception:
+                self._log_diagnostic("warn", f"Episode job {job_id}: Plex confirmation query failed")
                 sizes = {}
-            pending -= set(sizes.keys())
+            newly_confirmed = pending.intersection(sizes)
+            pending -= newly_confirmed
             with self._episode_job_lock:
                 job["plex_confirmed"] = len(eids) - len(pending)
             if not pending:
                 break
-            time.sleep(self.PLEX_CONFIRM_POLL_SECS)
+            if newly_confirmed:
+                next_rescan = time.monotonic() + self.PLEX_EPISODE_RESCAN_INTERVAL_SECS
+            if time.monotonic() >= next_rescan and attempts < self.PLEX_EPISODE_RESCAN_MAX_ATTEMPTS:
+                attempts += 1
+                self._log_event("info", f"Episode job {job_id}: requesting recovery scan {attempts}/{self.PLEX_EPISODE_RESCAN_MAX_ATTEMPTS} for {len(pending)} unconfirmed episode(s)")
+                self._request_plex_episode_scans(set(pending))
+                next_rescan = time.monotonic() + self.PLEX_EPISODE_RESCAN_INTERVAL_SECS
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                self._episode_job_stop.wait(min(self.PLEX_CONFIRM_POLL_SECS, remaining))
 
+        stopped = self._episode_job_stop.is_set()
         with self._episode_job_lock:
             job["plex_confirmed"] = len(eids) - len(pending)
-            job["status"] = "done"
+            job["status"] = "error" if pending else "done"
             job["finished_at"] = time.time()
+            if pending:
+                job["error"] = ("Confirmation interrupted" if stopped else "Plex confirmation timed out") + f": {len(pending)}/{len(eids)} episode(s) unconfirmed"
         if pending:
-            self._log_diagnostic("warn",
-                f'Episode activation job {job_id}: Plex confirmation timed out after {self.PLEX_CONFIRM_TIMEOUT_SECS}s '
-                f'with {len(pending)}/{len(eids)} episode(s) still unconfirmed by Plex')
+            self._log_event("warn", f"Episode job {job_id}: {job['error']}")
         else:
-            self._log_diagnostic("info", f'Episode activation job {job_id}: Plex confirmed all {len(eids)} episode(s)')
+            for attn_id in job.get("scan_attention_ids", []):
+                self._clear_needs_attention(attn_id)
+            self._log_event("info", f"Episode job {job_id}: Plex confirmed all {len(eids)} episode(s)")
 
     EPISODE_JOB_RETENTION_SECS = 600
 
@@ -2858,14 +2937,15 @@ class BridgeCore:
             if sizes:
                 self._save_state()
                 self._log_diagnostic("info", f"Episode activation: {len(sizes)}/{len(activated)} sizes confirmed before scan trigger")
-            scan_ok = self._trigger_plex_scan(section=category["plex_library_section"])
+            scan_ok = self._request_plex_episode_scans(activated)
             if not scan_ok:
-                self._add_needs_attention(
+                scan_attention_id = self._add_needs_attention(
                     "scan", category["plex_library_section"],
                     f"Plex scan: {category.get('name', category['plex_library_section'])}",
-                    "Plex library scan did not confirm completion",
+                    "Plex episode scan request failed",
                     retry_context={"section": category["plex_library_section"]},
                 )
+                job.setdefault("scan_attention_ids", []).append(scan_attention_id)
             for eid in activated:
                 entry = self._episodes_activated.get(eid)
                 if not entry or not entry.get("confirmed_size"):
