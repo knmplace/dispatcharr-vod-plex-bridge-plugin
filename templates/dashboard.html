@@ -1587,6 +1587,8 @@ async function runMovieAction(btnEl, path, movieIds, verb) {
     });
     if (data.status === 'error') {
       showToast(`${verb} failed`, data.message || 'Unknown error', 'error');
+    } else if (data.status === 'partial') {
+      showToast(`${verb}: cleanup incomplete`, data.message || 'See Needs Attention', 'error');
     } else {
       showToast(`${verb} complete`, namesPreview(data.names, movieIds.length), 'success');
     }

@@ -4733,6 +4733,7 @@ class BridgeCore:
         self._save_state()
 
         plex_removed = 0
+        cleanup_failed = []
         names = []
         if deactivated:
             # Bead dispatcharr-vod-plex-bridge-plugin-1nrl: routed through the
@@ -4750,7 +4751,7 @@ class BridgeCore:
                     plex_removed += n
                     return n
 
-                self._remove_title_fully(
+                removal = self._remove_title_fully(
                     "movie", ref_id=mid, name=name,
                     plex_delete_fn=_do_plex_delete,
                     folder_delete_fn=lambda m=mid, fh=folder_hint: self._remove_strm_for_movies(
@@ -4759,13 +4760,21 @@ class BridgeCore:
                     history_category="deactivated_movies",
                     retry_context={"folder_hint": folder_hint},
                 )
+                if not removal["ok"]:
+                    cleanup_failed.append(name)
             titles = ", ".join(f'"{n}"' for n in names)
             self._log_event(
-                "info",
-                f"Deactivated {len(deactivated)} movie(s): {titles} — removed {plex_removed} from Plex",
+                "warn" if cleanup_failed else "info",
+                f"Deactivated {len(deactivated)} movie(s): {titles} — removed {plex_removed} from Plex"
+                + (f"; cleanup incomplete for {len(cleanup_failed)} movie(s), see Needs Attention" if cleanup_failed else ""),
             )
 
-        return {"status": "ok", "deactivated": len(deactivated), "plex_removed": plex_removed, "names": names}
+        return {
+            "status": "partial" if cleanup_failed else "ok",
+            "deactivated": len(deactivated), "plex_removed": plex_removed, "names": names,
+            "cleanup_failed": cleanup_failed,
+            "message": "Cleanup incomplete; see Needs Attention" if cleanup_failed else "",
+        }
 
     def _generate_strm_for_movies(self, movie_ids):
         strm_dir = self.settings.get("strm_output_dir", "/data/strm")
@@ -4835,7 +4844,8 @@ class BridgeCore:
         Movie row is already gone from Dispatcharr's DB (e.g. after an M3U
         refresh drops it). Only falls back to recomputing the name from the
         live Movie row for older activations from before strm_folder was
-        tracked.
+        tracked. Returns True when all known folders were removed or were
+        already absent; an unknown folder or deletion error returns False.
         """
         strm_dir = self.settings.get("strm_output_dir", "/data/strm")
         folder_hints = folder_hints or {}
@@ -4845,6 +4855,7 @@ class BridgeCore:
         except Exception:
             Movie = None
 
+        removed = True
         for mid in movie_ids:
             folder_name = folder_hints.get(mid) or self._activated.get(mid, {}).get("strm_folder")
 
@@ -4859,6 +4870,7 @@ class BridgeCore:
 
             if not folder_name:
                 logger.warning(f"STRM removal skipped for movie {mid}: no known folder name")
+                removed = False
                 continue
 
             try:
@@ -4868,6 +4880,8 @@ class BridgeCore:
                     logger.info(f"STRM removed: {folder_name}")
             except Exception as e:
                 logger.error(f"STRM removal error for {folder_name}: {e}")
+                removed = False
+        return removed
 
     # --- Unified full-removal routine (folder delete + Plex API delete) ---
     #
@@ -5313,8 +5327,17 @@ class BridgeCore:
                     result = {"status": "ok" if ok else "error"}
                 elif kind == "removal":
                     removal_kind = ctx.get("removal_kind", "movie")
+                    folder_delete_fn = None
                     if removal_kind == "movie":
                         plex_fn = lambda: self._plex_delete_movies([entry["ref_id"]])
+                        if not ctx.get("folder_path"):
+                            # Deactivation already removed the activation record.
+                            # Reuse its saved folder hint rather than skipping
+                            # folder cleanup and incorrectly resolving the warning.
+                            folder_delete_fn = lambda: self._remove_strm_for_movies(
+                                [entry["ref_id"]],
+                                folder_hints={entry["ref_id"]: ctx.get("folder_hint")},
+                            )
                     else:
                         plex_fn = lambda: self._plex_delete_episodes(
                             {entry["ref_id"]: ctx.get("plex_match_entry", {})}
@@ -5322,6 +5345,8 @@ class BridgeCore:
                     retry_result = self._remove_title_fully(
                         removal_kind, entry["ref_id"], entry["name"], plex_fn,
                         folder_path=ctx.get("folder_path"),
+                        folder_delete_fn=folder_delete_fn,
+                        retry_context=ctx,
                     )
                     ok = retry_result["ok"]
                     result = {"status": "ok" if ok else "error", "message": "Removal retry failed"}
@@ -5417,45 +5442,108 @@ class BridgeCore:
             pass
         return None
 
+    # Cover the common 30-second rclone directory-cache window without
+    # retrying forever. Each HTTP operation also has its own short timeout.
+    PLEX_MOVIE_DELETE_RETRY_DELAYS_SECS = (0, 2, 5, 10, 15, 15)
+
+    def _plex_delete_movie_entry(self, plex_url, plex_token, rating_key, title):
+        """Delete one known movie entry and verify its absence.
+
+        A missing entry is a successful no-op (zero deletions), not an API
+        failure. Read-only remote mounts can temporarily retain a file after
+        deactivation, so retry rejected deletes with bounded backoff.
+        """
+        url = f"{plex_url}/library/metadata/{rating_key}"
+        headers = {"X-Plex-Token": plex_token}
+        deleted = False
+        last_error = "entry still present"
+        for delay in self.PLEX_MOVIE_DELETE_RETRY_DELAYS_SECS:
+            if delay:
+                time.sleep(delay)
+            try:
+                before = requests.get(url, headers=headers, timeout=5)
+                if before.status_code == 404:
+                    return int(deleted)
+                if before.status_code != 200:
+                    last_error = f"verification returned HTTP {before.status_code}"
+                    if before.status_code in (401, 403):
+                        break
+                    continue
+
+                response = requests.delete(url, headers=headers, timeout=5)
+                if response.status_code in (200, 204):
+                    deleted = True
+                elif response.status_code not in (400, 404, 409, 423, 429) and response.status_code < 500:
+                    last_error = f"delete returned HTTP {response.status_code}"
+                    break
+                last_error = f"delete returned HTTP {response.status_code}; entry still present"
+                after = requests.get(url, headers=headers, timeout=5)
+                if after.status_code == 404:
+                    logger.info(f"Plex movie removal verified: {title} (key {rating_key})")
+                    return int(deleted)
+                if after.status_code != 200:
+                    last_error = f"verification returned HTTP {after.status_code}"
+                logger.warning(f"Plex movie removal pending for key {rating_key}: {last_error}")
+            except requests.RequestException:
+                # Do not include request URLs/headers or arbitrary server
+                # response bodies: they can contain authentication details.
+                last_error = "Plex request failed or timed out"
+        raise RuntimeError(f"Plex movie {rating_key} removal not confirmed: {last_error}")
+
     def _plex_delete_movies(self, movie_ids):
         plex_url = self.settings.get("plex_url", "")
         plex_token = self.settings.get("plex_token", "")
         section = self.settings.get("plex_library_section", 7)
         if not plex_url or not plex_token:
-            return 0
+            raise RuntimeError("Plex removal is not configured")
         try:
             resp = requests.get(
                 f"{plex_url}/library/sections/{section}/all",
-                params={"X-Plex-Token": plex_token},
-                headers={"Accept": "application/json"},
+                headers={"X-Plex-Token": plex_token, "Accept": "application/json"},
                 timeout=15,
             )
-            if resp.status_code != 200:
-                logger.warning(f"Plex library query failed: {resp.status_code}")
-                return 0
+        except requests.RequestException:
+            raise RuntimeError("Plex movie library query failed or timed out") from None
+        if resp.status_code != 200:
+            raise RuntimeError(f"Plex movie library query returned HTTP {resp.status_code}")
+        try:
+            container = resp.json()["MediaContainer"]
+            items = container.get("Metadata", [])
+            if not isinstance(items, list):
+                raise ValueError("Invalid metadata list")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise RuntimeError("Plex movie library query returned invalid JSON") from None
+        id_set = {str(mid) for mid in movie_ids}
 
-            items = resp.json().get("MediaContainer", {}).get("Metadata", [])
-            id_set = {str(mid) for mid in movie_ids}
+        def matches(filename):
+            match = re.search(r'(?:[/\\](\d+)|\[(\d+)\])\.(?:mkv|mp4)$', filename)
+            return bool(match and (match.group(1) or match.group(2)) in id_set)
 
-            to_delete = []
-            for item in items:
-                parts = item.get("Media", [{}])[0].get("Part", [])
-                for part in parts:
-                    filename = part.get("file", "")
-                    m = re.search(r'[/\\](\d+)\.(mkv|mp4)$', filename)
-                    if not m:
-                        m = re.search(r'\[(\d+)\]\.(mkv|mp4)$', filename)
-                    if m and m.group(1) in id_set:
-                        to_delete.append((item.get("ratingKey"), item.get("title", "?")))
-                        break
+        to_delete = []
+        for item in items:
+            parts = [part for media in item.get("Media", []) for part in media.get("Part", [])]
+            if not any(matches(part.get("file", "")) for part in parts):
+                continue
+            # A metadata DELETE removes every version of a movie. Never
+            # delete a merged local/other copy along with the VOD version.
+            if not all(matches(part.get("file", "")) for part in parts):
+                raise RuntimeError("Plex movie includes other media versions; refusing whole-item deletion")
+            rating_key = item.get("ratingKey")
+            if not rating_key:
+                raise RuntimeError("Plex movie has no metadata key; removal not confirmed")
+            to_delete.append((rating_key, item.get("title", "?")))
 
-            # v2.4.2: parallelized -- see _plex_delete_batch docstring.
-            removed = self._plex_delete_batch(plex_url, plex_token, to_delete, "movie")
-            logger.info(f"Plex cleanup: removed {removed} items")
-            return removed
-        except Exception as e:
-            logger.error(f"Plex removal failed: {e}")
+        if not to_delete:
+            logger.info("Plex movie already absent; no deletion needed")
             return 0
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            removed = sum(pool.map(
+                lambda item: self._plex_delete_movie_entry(plex_url, plex_token, *item),
+                to_delete,
+            ))
+        logger.info(f"Plex cleanup: removed {removed} items; absence verified")
+        return removed
 
     def _fetch_plex_movie_sizes(self, movie_ids=None):
         """Query Plex's own library JSON and return {movie_id_str: size_bytes}
