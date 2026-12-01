@@ -5639,7 +5639,25 @@ class BridgeCore:
         "CZ", "SK", "HU",
     })
 
+    # EN is a provider language tag, not a country-code suffix.
+    _PROVIDER_PREFIX_CODES = _COUNTRY_SUFFIX_CODES | {"EN"}
+
     def _clean_title(self, name):
+        # Providers use boxed (┃NL┃) or single-bar (BE┃ / EN┃) tags.
+        # Limit stripping to known codes and preserve empty/title-only tags.
+        name = name or ""
+        prefix = re.match(r"^(?:[|┃│]\s*)?([A-Z]{2,3})\s*[|┃│]\s*", name)
+        if prefix and prefix.group(1) in self._PROVIDER_PREFIX_CODES:
+            remainder = name[prefix.end():].strip()
+            if remainder:
+                name = remainder
+        # Strip technical suffixes only after an explicit year delimiter.
+        # Keeping the year lets the existing rules below remove it once.
+        name = re.sub(
+            r"((?:\s+-\s*\d{4}|\s*\(\d{4}\)))"
+            r"(?:\s+(?:HEVC|H[ .]?26[45]|X26[45]|AVC|4K|2160P|1080P|720P|HDR|UHD|FHD|HD|SD))+$",
+            r"\1", name, flags=re.I,
+        )
         # (code note: from PR #2 -- guard tightened after live data showed a
         # false-positive: "2LDK - 2003" is a real film title (2LDK, 2003),
         # not a tagged title. Stripping left only the bare year "2003",
