@@ -59,6 +59,17 @@ class MovieRemovalTests(unittest.TestCase):
         self.assertFalse(self.folder.exists())
         self.assertEqual(self.bridge._needs_attention, {})
 
+    def test_plex_rejection_creates_real_failure_warning(self):
+        self.make_folder()
+        self.activate()
+        self.bridge._plex_delete_movies.side_effect = RuntimeError('Plex delete returned HTTP 400')
+        result = self.bridge.deactivate_movies({'movie_ids': ['1']})
+        self.assertEqual(result['status'], 'partial')
+        self.assertEqual(result['cleanup_failed'], ['Example Movie'])
+        self.assertFalse(self.folder.exists())
+        self.assertTrue(any('HTTP 400' in e['message'] for e in self.bridge._needs_attention.values()))
+        self.bridge._append_history.assert_not_called()
+
     def test_already_absent_known_folder_is_success(self):
         self.assertTrue(self.bridge._remove_strm_for_movies(
             ['1'], folder_hints={'1': self.folder.name}))
@@ -99,6 +110,104 @@ class MovieRemovalTests(unittest.TestCase):
         self.assertEqual(result['results'][0]['status'], 'error')
         self.assertTrue(self.folder.exists())
         self.assertIn(warning, self.bridge._needs_attention)
+
+
+class PlexMovieDeletionTests(unittest.TestCase):
+    def setUp(self):
+        self.bridge = BridgeCore.__new__(BridgeCore)
+        self.bridge.settings = {'plex_url': 'http://plex.invalid',
+                                'plex_token': 'test-token', 'plex_library_section': 4}
+        self.bridge.PLEX_MOVIE_DELETE_RETRY_DELAYS_SECS = (0, 0, 0)
+
+    def response(self, status, payload=None):
+        r = Mock(status_code=status)
+        r.json.return_value = payload
+        return r
+
+    def delete_entry(self):
+        return self.bridge._plex_delete_movie_entry(
+            'http://plex.invalid', 'test-token', '42', 'Example Movie')
+
+    def test_absent_entry_needs_no_delete(self):
+        with patch('bridge.requests.get', return_value=self.response(404)), patch('bridge.requests.delete') as delete:
+            self.assertEqual(self.delete_entry(), 0)
+        delete.assert_not_called()
+
+    def test_success_requires_verified_absence(self):
+        with patch('bridge.requests.get', side_effect=[self.response(200), self.response(404)]), patch('bridge.requests.delete', return_value=self.response(204)):
+            self.assertEqual(self.delete_entry(), 1)
+
+    def test_rejected_delete_retries_then_verifies(self):
+        with patch('bridge.requests.get', side_effect=[self.response(200), self.response(200), self.response(200), self.response(404)]), patch('bridge.requests.delete', side_effect=[self.response(400), self.response(200)]) as delete:
+            self.assertEqual(self.delete_entry(), 1)
+        self.assertEqual(delete.call_count, 2)
+
+    def test_persistent_rejection_raises_instead_of_returning_zero(self):
+        with patch('bridge.requests.get', return_value=self.response(200)), patch('bridge.requests.delete', return_value=self.response(400)) as delete:
+            with self.assertRaisesRegex(RuntimeError, 'HTTP 400'):
+                self.delete_entry()
+        self.assertEqual(delete.call_count, 3)
+
+    def test_accepted_delete_with_entry_still_present_is_failure(self):
+        with patch('bridge.requests.get', return_value=self.response(200)), patch('bridge.requests.delete', return_value=self.response(200)):
+            with self.assertRaisesRegex(RuntimeError, 'not confirmed'):
+                self.delete_entry()
+
+    def test_authorization_failure_does_not_retry_delete(self):
+        with patch('bridge.requests.get', return_value=self.response(200)), patch('bridge.requests.delete', return_value=self.response(403)) as delete:
+            with self.assertRaisesRegex(RuntimeError, 'HTTP 403'):
+                self.delete_entry()
+        self.assertEqual(delete.call_count, 1)
+
+    def test_request_exception_is_sanitized(self):
+        import requests
+        with patch('bridge.requests.get', side_effect=requests.ConnectionError('secret-url-token')):
+            with self.assertRaises(RuntimeError) as error:
+                self.delete_entry()
+        self.assertNotIn('secret-url-token', str(error.exception))
+
+    def test_backoff_is_bounded_and_used(self):
+        self.bridge.PLEX_MOVIE_DELETE_RETRY_DELAYS_SECS = (0, 2, 5)
+        with patch('bridge.requests.get', return_value=self.response(200)), patch('bridge.requests.delete', return_value=self.response(400)), patch('bridge.time.sleep') as sleep:
+            with self.assertRaises(RuntimeError):
+                self.delete_entry()
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 5])
+
+    def test_library_query_failure_is_not_already_absent(self):
+        with patch('bridge.requests.get', return_value=self.response(500)):
+            with self.assertRaisesRegex(RuntimeError, 'HTTP 500'):
+                self.bridge._plex_delete_movies(['1'])
+
+    def test_malformed_library_response_is_not_already_absent(self):
+        for payload in ({}, {'MediaContainer': {'Metadata': None}}):
+            with self.subTest(payload=payload), patch('bridge.requests.get', return_value=self.response(200, payload)):
+                with self.assertRaisesRegex(RuntimeError, 'invalid JSON'):
+                    self.bridge._plex_delete_movies(['1'])
+
+    def test_already_absent_movie_returns_zero(self):
+        payload = {'MediaContainer': {'Metadata': []}}
+        with patch('bridge.requests.get', return_value=self.response(200, payload)), patch.object(self.bridge, '_plex_delete_movie_entry') as delete:
+            self.assertEqual(self.bridge._plex_delete_movies(['1']), 0)
+        delete.assert_not_called()
+
+    def test_merged_local_copy_is_not_deleted(self):
+        payload = {'MediaContainer': {'Metadata': [{'ratingKey': '42', 'Media': [
+            {'Part': [{'file': '/mnt/vod-plugin/Example [1].mkv'}]},
+            {'Part': [{'file': '/local/Example.mkv'}]},
+        ]}]}}
+        with patch('bridge.requests.get', return_value=self.response(200, payload)), patch.object(self.bridge, '_plex_delete_movie_entry') as delete:
+            with self.assertRaisesRegex(RuntimeError, 'other media versions'):
+                self.bridge._plex_delete_movies(['1'])
+        delete.assert_not_called()
+
+    def test_only_exact_movie_id_is_deleted(self):
+        payload = {'MediaContainer': {'Metadata': [
+            {'ratingKey': '42', 'title': 'Example', 'Media': [{'Part': [{'file': '/mnt/vod-plugin/Example [1].mkv'}]}]},
+            {'ratingKey': '43', 'title': 'Other', 'Media': [{'Part': [{'file': '/mnt/vod-plugin/Other [11].mkv'}]}]},
+        ]}}
+        with patch('bridge.requests.get', return_value=self.response(200, payload)), patch.object(self.bridge, '_plex_delete_movie_entry', return_value=1) as delete:
+            self.assertEqual(self.bridge._plex_delete_movies(['1']), 1)
+        delete.assert_called_once_with('http://plex.invalid', 'test-token', '42', 'Example')
 
 
 if __name__ == '__main__':
