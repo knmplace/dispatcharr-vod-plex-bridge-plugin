@@ -1116,6 +1116,8 @@ class BridgeCore:
             tried_ids.add(str(relation.stream_id))
 
             result = self._probe_audio_for_relation(movie, relation)
+            if result.get("status") in ("provider_busy", "capacity_unknown", "profile_unavailable"):
+                break
             self._record_audio_probe_stats(movie, relation, result, persist=False)
             self._log_audio_probe_result(movie, relation, result)
 
@@ -2781,7 +2783,7 @@ class BridgeCore:
             # Step 3: Pick least-loaded provider (no capacity check)
             try:
                 best_relation = min(relations,
-                    key=lambda r: self._get_provider_current_stream_count(r.m3u_account_id))
+                    key=lambda r: self._provider_load_sort_key(r.m3u_account_id))
                 provider_name = self._account_name(best_relation.m3u_account_id)
                 current_streams = self._get_provider_current_stream_count(best_relation.m3u_account_id)
             except Exception as e:
@@ -4154,13 +4156,11 @@ class BridgeCore:
             cached = self._recent_episode_redirects.get(eid)
             if cached and (time.time() - cached[0]) < self.REDIRECT_COALESCE_SECS:
                 _, redirect_url, error, account_id, stream_id = cached
-                if redirect_url and account_id:
-                    if self._account_has_capacity(account_id):
-                        pass
-                    else:
-                        time.sleep(self.REDIRECT_BURST_STAGGER_SECS)
-                        return redirect_url, error, account_id, stream_id
-                else:
+                if redirect_url and not error:
+                    # This is a bare proxy URL, not a session/profile URL.
+                    # Spare capacity says nothing about another session's
+                    # lifecycle; Dispatcharr resolves that on each request.
+                    time.sleep(self.REDIRECT_BURST_STAGGER_SECS)
                     return redirect_url, error, account_id, stream_id
 
             if eid not in self._episodes_activated:
@@ -5950,27 +5950,8 @@ class BridgeCore:
             return f"account #{account_id}"
 
     def _get_provider_current_stream_count(self, account_id):
-        """Get current number of active streams for a provider account.
-
-        Used during activation to pick the least-loaded provider.
-        Falls back to 0 (assume available) if the check can't be performed.
-        """
-        try:
-            from apps.m3u.models import M3UAccountProfile
-            from apps.m3u.connection_pool import get_profile_active_connection_count
-            from core.utils import RedisClient
-
-            profile = M3UAccountProfile.objects.filter(
-                m3u_account_id=account_id, is_active=True
-            ).order_by("-is_default").first()
-            if profile is None:
-                return 0
-
-            redis_client = RedisClient.get_client()
-            return get_profile_active_connection_count(profile, redis_client)
-        except Exception as e:
-            logger.debug(f"Stream count check skipped for account {account_id}: {e}")
-            return 0
+        """Aggregate active-profile load; None means the count is unavailable."""
+        return self._account_profile_state(account_id)["connections"]
 
     def _resolve_relation(self, movie_id, persist_pick=False):
         mid = str(movie_id)
@@ -6029,6 +6010,16 @@ class BridgeCore:
             "message": "",
             "method": "ffprobe",
         }
+
+        capacity = self._account_profile_state(relation.m3u_account_id)["status"]
+        if capacity != "available":
+            result["method"] = "capacity_check"
+            result["status"], result["message"] = {
+                "busy": ("provider_busy", "All eligible provider profiles are busy"),
+                "unknown": ("capacity_unknown", "Could not check provider connection capacity"),
+                "unavailable": ("profile_unavailable", "No usable active default provider profile is configured"),
+            }[capacity]
+            return result
 
         ffprobe = shutil.which("ffprobe")
         if not ffprobe:
@@ -6097,7 +6088,15 @@ class BridgeCore:
 
             if proc.returncode != 0:
                 result["status"] = "probe_failed"
-                result["message"] = (proc.stderr or proc.stdout or "ffprobe failed").strip()[:240]
+                result["message"] = "Provider stream probe failed; audio could not be verified"
+                # A slot may be taken after the advisory capacity check. Only
+                # call it busy when Dispatcharr created no probe session and
+                # the account really is full, not for arbitrary provider 503s.
+                if (re.search(r"(?:HTTP error|Server returned)\s+(?:429|503)\b", proc.stderr or "")
+                        and self._vod_session_exists(session_id) is False
+                        and self._account_profile_state(relation.m3u_account_id)["status"] == "busy"):
+                    result["status"] = "provider_busy"
+                    result["message"] = "Provider capacity became unavailable before the probe started"
                 return result
 
             try:
@@ -6247,28 +6246,13 @@ class BridgeCore:
                 failed_names.append(movie.name)
                 continue
 
-            chosen_relation = None
-            audio_checks = {}
-            for relation in relations:
-                if not self._account_has_capacity(relation.m3u_account_id):
-                    logger.info(
-                        f"Skipping audio probe for movie {mid} via account "
-                        f"{relation.m3u_account_id} — no free connection slot"
-                    )
-                    continue
-                result = self._probe_audio_for_relation(movie, relation)
-                audio_checks[str(relation.stream_id)] = result
-                self._record_audio_probe_stats(movie, relation, result, persist=False)
-                self._log_audio_probe_result(movie, relation, result)
-                if result.get("status") == "ok":
-                    chosen_relation = relation
-                    break
+            chosen_relation, audio_checks = self._select_audio_relation(movie, relations)
 
             if chosen_relation is None:
                 failed.append({
                     "id": mid,
                     "name": movie.name,
-                    "message": "No provider stream with detectable audio found",
+                    "message": self._audio_activation_failure(audio_checks),
                 })
                 failed_names.append(movie.name)
                 continue
@@ -6335,7 +6319,7 @@ class BridgeCore:
                 failed_titles = ", ".join(f'"{n}"' for n in failed_names)
                 self._log_event(
                     "warn",
-                    f"Activation skipped {len(failed)} movie(s) with no detectable audio: {failed_titles}",
+                    f"Activation skipped {len(failed)} movie(s): {failed_titles}",
                 )
             return {
                 "status": "ok",
@@ -6350,11 +6334,11 @@ class BridgeCore:
             failed_titles = ", ".join(f'"{n}"' for n in failed_names)
             self._log_event(
                 "warn",
-                f"Activation failed: no detectable audio on any provider for {len(failed)} movie(s): {failed_titles}",
+                f"Activation failed for {len(failed)} movie(s): {failed_titles}",
             )
             return {
                 "status": "error",
-                "message": "No provider stream with detectable audio found",
+                "message": failed[0]["message"],
                 "activated": 0,
                 "names": [],
                 "failed": failed,
@@ -6546,28 +6530,13 @@ class BridgeCore:
                 failed_names.append(movie.name)
                 continue
 
-            chosen_relation = None
-            audio_checks = {}
-            for relation in relations:
-                if not self._account_has_capacity(relation.m3u_account_id):
-                    logger.info(
-                        f"Skipping audio probe for movie {mid} via account "
-                        f"{relation.m3u_account_id} — no free connection slot"
-                    )
-                    continue
-                result = self._probe_audio_for_relation(movie, relation)
-                audio_checks[str(relation.stream_id)] = result
-                self._record_audio_probe_stats(movie, relation, result, persist=False)
-                self._log_audio_probe_result(movie, relation, result)
-                if result.get("status") == "ok":
-                    chosen_relation = relation
-                    break
+            chosen_relation, audio_checks = self._select_audio_relation(movie, relations)
 
             if chosen_relation is None:
                 failed.append({
                     "id": mid,
                     "name": movie.name,
-                    "message": "No provider stream with detectable audio found",
+                    "message": self._audio_activation_failure(audio_checks),
                 })
                 failed_names.append(movie.name)
                 continue
@@ -6689,6 +6658,9 @@ class BridgeCore:
             return {"status": "error", "message": error}
 
         result = self._probe_audio_for_relation(movie, relation)
+        if result.get("status") in ("provider_busy", "capacity_unknown", "profile_unavailable"):
+            return {"status": "error", "movie_id": mid, "name": movie.name,
+                    "audio_check": result, "message": result["message"]}
         self._record_audio_probe_stats(movie, relation, result, persist=True)
         self._log_audio_probe_result(movie, relation, result)
 
@@ -6863,31 +6835,86 @@ class BridgeCore:
         except Exception as e:
             logger.debug(f"Global max-concurrent sweep skipped: {e}")
 
-    def _account_has_capacity(self, account_id):
-        """True if the given M3U account's default active profile currently
-        has a free connection slot, per Dispatcharr's own Redis-backed
-        connection pool (apps.m3u.connection_pool) — the same check
-        apps.proxy.vod_proxy.views uses before it 503s a request. Returns
-        True (assume available) if the check can't be performed for any
-        reason, so a lookup failure here never blocks playback outright —
-        worst case we're back to today's behavior for that one request.
+    def _account_profile_state(self, account_id):
+        """Read all active profiles; Dispatcharr still selects/reserves the slot.
+
+        Unknown capacity is distinct from both zero load and a full account.
+        Use Dispatcharr's pool check so credential/server-group limits apply.
         """
         try:
             from apps.m3u.models import M3UAccountProfile
-            from apps.m3u.connection_pool import pool_has_capacity_for_profile
+            from apps.m3u.connection_pool import (
+                get_profile_connection_count, pool_has_capacity_for_profile,
+            )
             from core.utils import RedisClient
+            profiles = list(M3UAccountProfile.objects.filter(
+                m3u_account_id=account_id, is_active=True,
+            ).order_by("-is_default", "id"))
+            # Match the native VOD selector's requirement for a default.
+            if not profiles or not any(p.is_default for p in profiles):
+                return {"status": "unavailable", "connections": None}
+            redis = RedisClient.get_client()
+            if redis is None:
+                return {"status": "unknown", "connections": None}
+            counts = [get_profile_connection_count(p, redis) for p in profiles]
+            available = any(pool_has_capacity_for_profile(p, redis) for p in profiles)
+            return {"status": "available" if available else "busy", "connections": sum(counts)}
+        except Exception:
+            # Exception strings may contain a connection URL or credentials.
+            return {"status": "unknown", "connections": None}
 
-            profile = M3UAccountProfile.objects.filter(
-                m3u_account_id=account_id, is_active=True
-            ).order_by("-is_default").first()
-            if profile is None:
-                return True
+    def _account_has_capacity(self, account_id):
+        return self._account_profile_state(account_id)["status"] == "available"
 
-            redis_client = RedisClient.get_client()
-            return pool_has_capacity_for_profile(profile, redis_client)
-        except Exception as e:
-            logger.debug(f"Capacity check skipped for account {account_id}: {e}")
-            return True
+    def _provider_load_sort_key(self, account_id):
+        state = self._account_profile_state(account_id)
+        return (state["status"] != "available",
+                state["connections"] if state["connections"] is not None else float("inf"))
+
+    def _select_audio_relation(self, movie, relations):
+        """Share probe selection across synchronous and background activation."""
+        checks = {}
+        busy_accounts = set()
+        for relation in relations:
+            if relation.m3u_account_id in busy_accounts:
+                continue
+            result = self._probe_audio_for_relation(movie, relation)
+            checks[str(relation.stream_id)] = result
+            if result.get("status") in ("provider_busy", "capacity_unknown", "profile_unavailable"):
+                busy_accounts.add(relation.m3u_account_id)
+                self._log_event("warn", f'Activation check for "{movie.name}": {result["message"]}')
+                continue
+            self._record_audio_probe_stats(movie, relation, result, persist=False)
+            self._log_audio_probe_result(movie, relation, result)
+            if result.get("status") == "ok":
+                return relation, checks
+        return None, checks
+
+    @staticmethod
+    def _audio_activation_failure(checks):
+        statuses = {r.get("status") for r in checks.values()}
+        if "provider_busy" in statuses:
+            if statuses == {"provider_busy"}:
+                return "All eligible provider profiles are busy; retry when a connection is available"
+            return "Some candidate provider profiles are busy; activation could not complete"
+        if "capacity_unknown" in statuses:
+            return "Could not check provider connection capacity; retry later"
+        if "profile_unavailable" in statuses:
+            return "No usable active default provider profile is configured"
+        if "probe_failed" in statuses:
+            return "Provider stream probe failed; audio could not be verified"
+        return "No provider stream with detectable audio found"
+
+    def _vod_session_exists(self, session_id):
+        """Inspect only our probe session, never reserve or release account slots."""
+        if not session_id:
+            return None
+        try:
+            from core.utils import RedisClient
+            redis = RedisClient.get_client()
+            return bool(redis.exists(f"vod_persistent_connection:{session_id}")) if redis is not None else None
+        except Exception:
+            return None
 
     def _pick_relation_with_capacity(self, relations, preferred):
         """Return `preferred` if its account has a free connection slot right
@@ -6957,20 +6984,11 @@ class BridgeCore:
             cached = self._recent_redirects.get(mid)
             if cached and (time.time() - cached[0]) < self.REDIRECT_COALESCE_SECS:
                 _, redirect_url, error, account_id, stream_id = cached
-                if redirect_url and account_id:
-                    if self._account_has_capacity(account_id):
-                        # A slot is free even though this account was picked
-                        # (and presumably still holding a connection) as
-                        # recently as REDIRECT_COALESCE_SECS ago — the prior
-                        # connection must have already dropped. Reusing the
-                        # cached redirect here would hand a resuming client
-                        # back the same now-dead connection instead of a
-                        # fresh one, so fall through and re-resolve instead.
-                        pass
-                    else:
-                        time.sleep(self.REDIRECT_BURST_STAGGER_SECS)
-                        return redirect_url, error, account_id, stream_id
-                else:
+                if redirect_url and not error:
+                    # This is a bare proxy URL, not a session/profile URL.
+                    # Spare capacity says nothing about another session's
+                    # lifecycle; Dispatcharr resolves that on each request.
+                    time.sleep(self.REDIRECT_BURST_STAGGER_SECS)
                     return redirect_url, error, account_id, stream_id
 
             movie, relation, _entry, error = self._resolve_relation(movie_id, persist_pick=True)
