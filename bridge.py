@@ -4835,7 +4835,8 @@ class BridgeCore:
         Movie row is already gone from Dispatcharr's DB (e.g. after an M3U
         refresh drops it). Only falls back to recomputing the name from the
         live Movie row for older activations from before strm_folder was
-        tracked.
+        tracked. Returns True when all known folders were removed or were
+        already absent; an unknown folder or deletion error returns False.
         """
         strm_dir = self.settings.get("strm_output_dir", "/data/strm")
         folder_hints = folder_hints or {}
@@ -4845,6 +4846,7 @@ class BridgeCore:
         except Exception:
             Movie = None
 
+        removed = True
         for mid in movie_ids:
             folder_name = folder_hints.get(mid) or self._activated.get(mid, {}).get("strm_folder")
 
@@ -4859,6 +4861,7 @@ class BridgeCore:
 
             if not folder_name:
                 logger.warning(f"STRM removal skipped for movie {mid}: no known folder name")
+                removed = False
                 continue
 
             try:
@@ -4868,6 +4871,8 @@ class BridgeCore:
                     logger.info(f"STRM removed: {folder_name}")
             except Exception as e:
                 logger.error(f"STRM removal error for {folder_name}: {e}")
+                removed = False
+        return removed
 
     # --- Unified full-removal routine (folder delete + Plex API delete) ---
     #
@@ -5313,8 +5318,17 @@ class BridgeCore:
                     result = {"status": "ok" if ok else "error"}
                 elif kind == "removal":
                     removal_kind = ctx.get("removal_kind", "movie")
+                    folder_delete_fn = None
                     if removal_kind == "movie":
                         plex_fn = lambda: self._plex_delete_movies([entry["ref_id"]])
+                        if not ctx.get("folder_path"):
+                            # Deactivation already removed the activation record.
+                            # Reuse its saved folder hint rather than skipping
+                            # folder cleanup and incorrectly resolving the warning.
+                            folder_delete_fn = lambda: self._remove_strm_for_movies(
+                                [entry["ref_id"]],
+                                folder_hints={entry["ref_id"]: ctx.get("folder_hint")},
+                            )
                     else:
                         plex_fn = lambda: self._plex_delete_episodes(
                             {entry["ref_id"]: ctx.get("plex_match_entry", {})}
@@ -5322,6 +5336,8 @@ class BridgeCore:
                     retry_result = self._remove_title_fully(
                         removal_kind, entry["ref_id"], entry["name"], plex_fn,
                         folder_path=ctx.get("folder_path"),
+                        folder_delete_fn=folder_delete_fn,
+                        retry_context=ctx,
                     )
                     ok = retry_result["ok"]
                     result = {"status": "ok" if ok else "error", "message": "Removal retry failed"}
