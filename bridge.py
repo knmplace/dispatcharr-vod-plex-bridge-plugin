@@ -5640,6 +5640,21 @@ class BridgeCore:
     })
 
     def _clean_title(self, name):
+        # Some providers delimit language tags with box-drawing bars.
+        # Limit this to known country codes so title text stays intact.
+        name = name or ""
+        boxed = re.match(r"^[|┃│]\s*([A-Z]{2,3})\s*[|┃│]\s*", name)
+        if boxed and boxed.group(1) in self._COUNTRY_SUFFIX_CODES:
+            remainder = name[boxed.end():].strip()
+            if remainder:
+                name = remainder
+        # Strip technical suffixes only after an explicit year delimiter.
+        # Keeping the year lets the existing rules below remove it once.
+        name = re.sub(
+            r"((?:\s+-\s*\d{4}|\s*\(\d{4}\)))"
+            r"(?:\s+(?:HEVC|H[ .]?26[45]|X26[45]|AVC|4K|2160P|1080P|720P|HDR|UHD|FHD|HD|SD))+$",
+            r"\1", name, flags=re.I,
+        )
         # (code note: from PR #2 -- guard tightened after live data showed a
         # false-positive: "2LDK - 2003" is a real film title (2LDK, 2003),
         # not a tagged title. Stripping left only the bare year "2003",
