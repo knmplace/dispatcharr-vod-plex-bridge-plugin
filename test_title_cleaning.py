@@ -22,6 +22,19 @@ class TitleCleaningTests(unittest.TestCase):
                     "Whiplash",
                 )
 
+    def test_single_bar_provider_prefixes(self):
+        for bar in ("|", "┃", "│"):
+            for code in ("BE", "NL", "EN", "FR", "US", "USA"):
+                with self.subTest(bar=bar, code=code):
+                    self.assertEqual(
+                        self.bridge._clean_title(f"{code}{bar} 10 Jaar BlindGetrouwd"),
+                        "10 Jaar BlindGetrouwd",
+                    )
+        self.assertEqual(
+            self.bridge._clean_title("EN┃ Devil's Peak - 2023 HEVC"),
+            "Devil's Peak",
+        )
+
     def test_technical_suffix_after_release_year(self):
         for year in (" - 2014", " (2014)"):
             for suffix in ("HEVC", "hevc", "H.264", "H265", "X264", "AVC",
@@ -53,7 +66,8 @@ class TitleCleaningTests(unittest.TestCase):
     def test_preserves_title_text(self):
         for title in ("1917", "2001 A Space Odyssey", "9 - Nine", "HEVC",
                       "Whiplash HEVC", "Whiplash - 2014 Remastered",
-                      "┃XX┃ Whiplash", "┃NL┃"):
+                      "┃XX┃ Whiplash", "XX┃ Whiplash", "┃NL┃", "BE┃",
+                      "EN┃", "The EN┃ Story", "Hanna (EN)"):
             with self.subTest(title=title):
                 self.assertEqual(self.bridge._clean_title(title), title)
 

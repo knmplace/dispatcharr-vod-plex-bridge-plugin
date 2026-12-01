@@ -5639,13 +5639,16 @@ class BridgeCore:
         "CZ", "SK", "HU",
     })
 
+    # EN is a provider language tag, not a country-code suffix.
+    _PROVIDER_PREFIX_CODES = _COUNTRY_SUFFIX_CODES | {"EN"}
+
     def _clean_title(self, name):
-        # Some providers delimit language tags with box-drawing bars.
-        # Limit this to known country codes so title text stays intact.
+        # Providers use boxed (┃NL┃) or single-bar (BE┃ / EN┃) tags.
+        # Limit stripping to known codes and preserve empty/title-only tags.
         name = name or ""
-        boxed = re.match(r"^[|┃│]\s*([A-Z]{2,3})\s*[|┃│]\s*", name)
-        if boxed and boxed.group(1) in self._COUNTRY_SUFFIX_CODES:
-            remainder = name[boxed.end():].strip()
+        prefix = re.match(r"^(?:[|┃│]\s*)?([A-Z]{2,3})\s*[|┃│]\s*", name)
+        if prefix and prefix.group(1) in self._PROVIDER_PREFIX_CODES:
+            remainder = name[prefix.end():].strip()
             if remainder:
                 name = remainder
         # Strip technical suffixes only after an explicit year delimiter.
